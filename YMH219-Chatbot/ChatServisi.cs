@@ -15,20 +15,19 @@ namespace YMH219_Chatbot
     {
         private static readonly HttpClient Http = new HttpClient
         {
-            Timeout = TimeSpan.FromSeconds(60)
+            Timeout = TimeSpan.FromSeconds(45)
         };
 
         private readonly List<SohbetMesaji> _gecmis = new List<SohbetMesaji>();
-        private string _sistemTalimati = "Sen YMH 219 Nesne Tabanlı Programlama dersi için yardımcı, açık ve anlaşılır bir sohbet asistanısın.";
+        private string _sistemTalimati = "Sen YMH 219 Nesne Tabanlı Programlama dersi için yardımcı bir sohbet botusun. Her zaman Türkçe, kısa ve anlaşılır cevap ver.";
 
-        public string EndpointUrl { get; set; } = "http://localhost:11434/api/chat";
-        public string ModelAdi { get; set; } = "llama3.2";
+        public string ModelAdi { get; set; } = "openai";
 
         public string SistemTalimati
         {
             get => _sistemTalimati;
             set => _sistemTalimati = string.IsNullOrWhiteSpace(value)
-                ? "Sen yardımcı bir sohbet asistanısın."
+                ? "Sen Türkçe konuşan yardımcı bir sohbet botusun."
                 : value.Trim();
         }
 
@@ -62,44 +61,51 @@ namespace YMH219_Chatbot
 
             var payload = new
             {
-                model = ModelAdi.Trim(),
-                messages = mesajListesi,
-                stream = false
+                model = string.IsNullOrWhiteSpace(ModelAdi) ? "openai" : ModelAdi.Trim(),
+                messages = mesajListesi
             };
 
             string jsonGonderilen = JsonSerializer.Serialize(payload);
             using var content = new StringContent(jsonGonderilen, Encoding.UTF8, "application/json");
 
-            using HttpResponseMessage response = await Http.PostAsync(EndpointUrl.Trim(), content, cancellationToken)
+            using HttpResponseMessage response = await Http
+                .PostAsync("https://text.pollinations.ai/", content, cancellationToken)
                 .ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
 
-            string jsonYanit = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            using JsonDocument doc = JsonDocument.Parse(jsonYanit);
+            string yanitMetni = (await response.Content.ReadAsStringAsync(cancellationToken)
+                .ConfigureAwait(false)).Trim();
 
-            JsonElement root = doc.RootElement;
-            if (root.TryGetProperty("message", out JsonElement messageElement) &&
-                messageElement.TryGetProperty("content", out JsonElement contentElement))
+            if (string.IsNullOrWhiteSpace(yanitMetni))
+                throw new InvalidOperationException("Modelden boş yanıt döndü.");
+
+            if (yanitMetni.StartsWith("{"))
             {
-                string botYaniti = contentElement.GetString() ?? string.Empty;
-                if (string.IsNullOrWhiteSpace(botYaniti))
-                    throw new InvalidOperationException("Modelden boş yanıt döndü.");
-
-                DateTime simdi = DateTime.Now;
-                _gecmis.Add(new SohbetMesaji("user", temizMesaj, simdi));
-                _gecmis.Add(new SohbetMesaji("assistant", botYaniti, simdi));
-
-                return botYaniti;
+                using JsonDocument doc = JsonDocument.Parse(yanitMetni);
+                if (doc.RootElement.TryGetProperty("choices", out JsonElement choices) &&
+                    choices.GetArrayLength() > 0 &&
+                    choices[0].TryGetProperty("message", out JsonElement msgEl) &&
+                    msgEl.TryGetProperty("content", out JsonElement contentEl))
+                {
+                    yanitMetni = (contentEl.GetString() ?? string.Empty).Trim();
+                }
             }
 
-            throw new InvalidOperationException("Model yanıtı beklenen JSON formatında değil.");
+            if (string.IsNullOrWhiteSpace(yanitMetni))
+                throw new InvalidOperationException("Model yanıtı boş geldi.");
+
+            DateTime simdi = DateTime.Now;
+            _gecmis.Add(new SohbetMesaji("user", temizMesaj, simdi));
+            _gecmis.Add(new SohbetMesaji("assistant", yanitMetni, simdi));
+
+            return yanitMetni;
         }
 
         public void GecmisiDosyayaKaydet(string dosyaYolu)
         {
             var sb = new StringBuilder();
             sb.AppendLine($"Sistem Talimatı: {_sistemTalimati}");
-            sb.AppendLine($"Model: {ModelAdi}");
+            sb.AppendLine($"Model/Servis: {ModelAdi}");
             sb.AppendLine(new string('=', 50));
 
             foreach (var m in _gecmis)
