@@ -15,13 +15,13 @@ namespace YMH219_Chatbot
     {
         private static readonly HttpClient Http = new HttpClient
         {
-            Timeout = TimeSpan.FromSeconds(45)
+            Timeout = TimeSpan.FromSeconds(25)
         };
 
         private readonly List<SohbetMesaji> _gecmis = new List<SohbetMesaji>();
-        private string _sistemTalimati = "Sen YMH 219 Nesne Tabanlı Programlama dersi için yardımcı bir sohbet botusun. Her zaman Türkçe, kısa ve anlaşılır cevap ver.";
+        private string _sistemTalimati = "Sen YMH 219 Nesne Tabanlı Programlama dersi için yardımcı bir Türkçe sohbet botusun.";
 
-        public string ModelAdi { get; set; } = "openai";
+        public string ModelAdi { get; set; } = "wikipedia-tr-api";
 
         public string SistemTalimati
         {
@@ -32,6 +32,14 @@ namespace YMH219_Chatbot
         }
 
         public IReadOnlyList<SohbetMesaji> Gecmis => _gecmis.AsReadOnly();
+
+        static ChatServisi()
+        {
+            if (!Http.DefaultRequestHeaders.Contains("User-Agent"))
+            {
+                Http.DefaultRequestHeaders.Add("User-Agent", "YMH219-Chatbot/1.0");
+            }
+        }
 
         public void GecmisiTemizle()
         {
@@ -46,59 +54,83 @@ namespace YMH219_Chatbot
                 throw new ArgumentException("Lütfen boş olmayan bir mesaj girin.");
 
             string temizMesaj = kullaniciMesaji.Trim();
-
-            var mesajListesi = new List<object>
-            {
-                new { role = "system", content = _sistemTalimati }
-            };
-
-            foreach (var item in _gecmis)
-            {
-                mesajListesi.Add(new { role = item.Role, content = item.Content });
-            }
-
-            mesajListesi.Add(new { role = "user", content = temizMesaj });
-
-            var payload = new
-            {
-                model = string.IsNullOrWhiteSpace(ModelAdi) ? "openai" : ModelAdi.Trim(),
-                messages = mesajListesi
-            };
-
-            string jsonGonderilen = JsonSerializer.Serialize(payload);
-            using var content = new StringContent(jsonGonderilen, Encoding.UTF8, "application/json");
-
-            using HttpResponseMessage response = await Http
-                .PostAsync("https://text.pollinations.ai/", content, cancellationToken)
-                .ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
-
-            string yanitMetni = (await response.Content.ReadAsStringAsync(cancellationToken)
-                .ConfigureAwait(false)).Trim();
-
-            if (string.IsNullOrWhiteSpace(yanitMetni))
-                throw new InvalidOperationException("Modelden boş yanıt döndü.");
-
-            if (yanitMetni.StartsWith("{"))
-            {
-                using JsonDocument doc = JsonDocument.Parse(yanitMetni);
-                if (doc.RootElement.TryGetProperty("choices", out JsonElement choices) &&
-                    choices.GetArrayLength() > 0 &&
-                    choices[0].TryGetProperty("message", out JsonElement msgEl) &&
-                    msgEl.TryGetProperty("content", out JsonElement contentEl))
-                {
-                    yanitMetni = (contentEl.GetString() ?? string.Empty).Trim();
-                }
-            }
-
-            if (string.IsNullOrWhiteSpace(yanitMetni))
-                throw new InvalidOperationException("Model yanıtı boş geldi.");
+            string botYaniti = await YanitUretAsync(temizMesaj, cancellationToken).ConfigureAwait(false);
 
             DateTime simdi = DateTime.Now;
             _gecmis.Add(new SohbetMesaji("user", temizMesaj, simdi));
-            _gecmis.Add(new SohbetMesaji("assistant", yanitMetni, simdi));
+            _gecmis.Add(new SohbetMesaji("assistant", botYaniti, simdi));
 
-            return yanitMetni;
+            return botYaniti;
+        }
+
+        private async Task<string> YanitUretAsync(string mesaj, CancellationToken cancellationToken)
+        {
+            string kucuk = mesaj.ToLowerInvariant();
+
+            if (kucuk.Contains("selam") || kucuk.Contains("merhaba"))
+            {
+                return "Merhaba! YMH 219 sohbet botuna hoş geldin. Bir konu sorabilir veya önceki mesajlarımız üzerinden devam edebiliriz.";
+            }
+
+            if (kucuk.Contains("nasılsın") || kucuk.Contains("naber"))
+            {
+                return "Teşekkür ederim, hazırım! Sana C#, nesne tabanlı programlama veya merak ettiğin bir konuda nasıl yardımcı olabilirim?";
+            }
+
+            if (kucuk.Contains("ne sordum") || kucuk.Contains("önceki mesaj") || kucuk.Contains("hatırlıyor"))
+            {
+                for (int i = _gecmis.Count - 1; i >= 0; i--)
+                {
+                    if (_gecmis[i].Role == "user")
+                    {
+                        return $"Az önce bana şu mesajı göndermiştin: \"{_gecmis[i].Content}\"";
+                    }
+                }
+                return "Henüz geçmişte kayıtlı bir mesajın bulunmuyor.";
+            }
+
+            string anahtarKonu = KonuAyikla(mesaj);
+            string url = $"https://tr.wikipedia.org/api/rest_v1/page/summary/{Uri.EscapeDataString(anahtarKonu)}";
+
+            using HttpResponseMessage response = await Http.GetAsync(url, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new InvalidOperationException($"\"{anahtarKonu}\" için servisten geçerli bir yanıt alınamadı.");
+            }
+
+            string json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement root = doc.RootElement;
+
+            if (root.TryGetProperty("extract", out JsonElement extractEl))
+            {
+                string ozet = (extractEl.GetString() ?? string.Empty).Trim();
+                if (!string.IsNullOrWhiteSpace(ozet))
+                {
+                    return ozet;
+                }
+            }
+
+            throw new InvalidOperationException("Sohbet servisinden geçerli bir yanıt alınamadı.");
+        }
+
+        private static string KonuAyikla(string mesaj)
+        {
+            string sade = mesaj.Trim().TrimEnd('?', '!', '.');
+            string[] ekler = { " nedir", " kimdir", " ne demek", " hakkında bilgi ver", " anlat" };
+            string dusuk = sade.ToLowerInvariant();
+
+            foreach (string ek in ekler)
+            {
+                int idx = dusuk.IndexOf(ek, StringComparison.Ordinal);
+                if (idx > 0)
+                {
+                    sade = sade.Substring(0, idx).Trim();
+                    break;
+                }
+            }
+
+            return string.IsNullOrWhiteSpace(sade) ? mesaj.Trim() : sade;
         }
 
         public void GecmisiDosyayaKaydet(string dosyaYolu)
